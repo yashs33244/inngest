@@ -37,3 +37,17 @@ func (o QueueOptions) ItemEnableKeyQueues(ctx context.Context, item QueueItem) b
 
 	return false
 }
+
+func (o QueueOptions) ItemEnableEarliestPeekTime(ctx context.Context, shardName string, item QueueItem) bool {
+	if o.QueueItemEarliestPeekTimeEnabled == nil {
+		return false
+	}
+
+	return o.QueueItemEarliestPeekTimeEnabled(
+		ctx,
+		shardName,
+		item.Data.Identifier.AccountID,
+		item.Data.Identifier.WorkspaceID,
+		item.FunctionID,
+	)
+}

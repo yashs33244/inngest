@@ -365,6 +365,7 @@ func (q *queue) RemoveQueueItem(ctx context.Context, scope osqueue.Scope, partit
 	keys := []string{
 		q.RedisClient.kg.PartitionQueueSet(enums.PartitionTypeDefault, partitionID, ""),
 		q.RedisClient.kg.QueueItem(),
+		q.RedisClient.kg.QueueItemEarliestPeekTime(itemID),
 	}
 
 	// If partitionID is a valid function UUID, append status index keys so the
@@ -420,6 +421,42 @@ func (q *queue) LoadQueueItem(ctx context.Context, itemID string) (*osqueue.Queu
 	qi.Data.JobID = &qi.ID
 
 	return qi, nil
+}
+
+func (q *queue) SetEarliestPeekTime(ctx context.Context, item osqueue.QueueItem, at time.Time) (time.Time, error) {
+	if item.ID == "" {
+		return time.Time{}, fmt.Errorf("cannot set earliest peek time for queue item with empty ID")
+	}
+
+	ctx = redis_telemetry.WithScope(redis_telemetry.WithOpName(ctx, "SetEarliestPeekTime"), redis_telemetry.ScopeQueue)
+
+	at = time.UnixMilli(at.UnixMilli())
+	client := q.RedisClient.Client()
+	key := q.RedisClient.kg.QueueItemEarliestPeekTime(item.ID)
+	value := strconv.FormatInt(at.UnixMilli(), 10)
+
+	prev, err := client.Do(ctx, client.B().
+		Set().
+		Key(key).
+		Value(value).
+		Nx().
+		Get().
+		Ex(osqueue.QueueItemEarliestPeekTimeTTL).
+		Build(),
+	).ToString()
+	if err == rueidis.Nil {
+		return at, nil
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("could not set earliest peek time: %w", err)
+	}
+
+	ms, err := strconv.ParseInt(prev, 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("could not parse earliest peek time %q: %w", prev, err)
+	}
+
+	return time.UnixMilli(ms), nil
 }
 
 // Peek takes n items from a queue, up until QueuePeekMax.  For peeking workflow/
@@ -767,6 +804,7 @@ func (q *queue) RequeueByJobID(ctx context.Context, jobID string, at time.Time) 
 		q.RedisClient.kg.AccountPartitionIndex(i.Data.Identifier.AccountID),
 
 		partitionZsetKey(fnPartition, q.RedisClient.kg),
+		q.RedisClient.kg.QueueItemEarliestPeekTime(jobID),
 	}
 
 	args, err := StrSlice([]any{

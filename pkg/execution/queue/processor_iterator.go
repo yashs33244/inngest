@@ -146,6 +146,44 @@ func (p *ProcessorIterator) Process(ctx context.Context, item *QueueItem) error 
 	item.Data.At = time.UnixMilli(item.AtMS)
 	item.Data.EnqueuedAt = time.UnixMilli(item.EnqueuedAt)
 
+	peekTime := p.StaticTime
+	if peekTime.IsZero() {
+		peekTime = p.Queue.Clock().Now()
+	}
+
+	// Check the sojourn delay for this item in the queue. Tracking system
+	// latency vs sojourn latency from concurrency is important.
+	//
+	// We record the first time an item is observed by this iterator before
+	// checking local worker capacity or the Constraint API. This must happen
+	// before constraints because constrained items may never reach Lease, and
+	// worker capacity should not prevent us from stamping every item returned by
+	// Peek. The Redis side key is set with NX, so the first observed peek wins
+	// and later attempts only read that original timestamp back into the item.
+	if p.Queue.Options().ItemEnableEarliestPeekTime(ctx, p.Queue.Shard().Name(), *item) {
+		earliestPeekTime, err := p.Queue.Shard().SetEarliestPeekTime(ctx, *item, peekTime)
+		if err != nil {
+			span.RecordError(err)
+			l.ReportError(err, "could not set earliest peek time")
+			return ErrProcessStopIterator
+		}
+		item.EarliestPeekTime = earliestPeekTime.UnixMilli()
+	}
+
+	if item.EarliestPeekTime > 0 {
+		span.SetAttributes(attribute.Int64("earliest_peek_time_ms", item.EarliestPeekTime))
+
+		expectedRunTimeMS := item.WallTimeMS
+		if expectedRunTimeMS == 0 {
+			expectedRunTimeMS = item.AtMS
+		}
+		if expectedRunTimeMS > 0 {
+			discoveryLatency := time.UnixMilli(item.EarliestPeekTime).Sub(time.UnixMilli(expectedRunTimeMS))
+			span.SetAttributes(attribute.Int64("expected_run_time_ms", expectedRunTimeMS))
+			span.SetAttributes(attribute.Int64("job_discovery_latency_ms", discoveryLatency.Milliseconds()))
+		}
+	}
+
 	if item.IsLeased(p.Queue.Clock().Now()) {
 		span.SetAttributes(attribute.String("skip_reason", "already_leased"))
 		metrics.IncrQueueItemProcessedCounter(ctx, metrics.CounterOpt{
@@ -275,34 +313,6 @@ func (p *ProcessorIterator) Process(ctx context.Context, item *QueueItem) error 
 	default:
 		l.ReportError(errors.New("unhandled queue constraint type"), fmt.Sprintf("constraint type: %s", constraintRes.LimitingConstraint))
 		// Limited but the constraint is unknown?
-	}
-
-	// Check the sojourn delay for this item in the queue. Tracking system latency vs
-	// sojourn latency from concurrency is important.
-	//
-	// Firstly, we check:  does the job store the first peek time?  If so, the
-	// delta between now and that time is the sojourn latency.  If not, this is either
-	// one of two cases:
-	//   - This is a new job in the queue, and we're peeking it for the first time.
-	//     Sojourn latency is 0.  Easy.
-	//   - We've peeked the queue since adding the job.  At this point, the only
-	//     conclusion is that the job wasn't peeked because of concurrency/capacity
-	//     issues, so the delta between now - job added is sojourn latency.
-	//
-	// NOTE: You might see that we use tracking semaphores and the worker itself has
-	// a maximum capacity.  We must ALWAYS peek the available capacity in our worker
-	// via the above Peek() call so that worker capacity doesn't prevent us from accessing
-	// all jobs in a peek.  This would break sojourn latency:  it only works if we know
-	// we're quitting early because of concurrency issues in a user's function, NOT because
-	// of capacity issues in our system.
-	//
-	// Anyway, here we set the first peek item to the item's start time if there was a
-	// peek since the job was added.
-	if p.Partition.Last > 0 && p.Partition.Last > item.AtMS {
-		// Fudge the earliest peek time because we know this wasn't peeked and so
-		// the peek time wasn't set;  but, as we were still processing jobs after
-		// the job was added this item was concurrency-limited.
-		item.EarliestPeekTime = item.AtMS
 	}
 
 	// We may return a keyError, which masks the actual error underneath.  If so,

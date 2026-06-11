@@ -40,6 +40,11 @@ type QueueProcessorOpt func(q *queueProcessor)
 // should fan out across every shard instead of resolving the account's shard.
 type AccountShardIterationEnabled func(ctx context.Context, accountID uuid.UUID) bool
 
+// QueueItemEarliestPeekTimeEnabled controls whether the queue records a
+// side-key timestamp for the first time an item is observed by the processor
+// iterator.
+type QueueItemEarliestPeekTimeEnabled func(ctx context.Context, shardName string, acctID, envID, fnID uuid.UUID) bool
+
 func WithName(name string) QueueProcessorOpt {
 	return func(q *queueProcessor) {
 		q.name = name
@@ -82,6 +87,14 @@ func WithAccountShardIterationEnabled(f AccountShardIterationEnabled) QueueOpt {
 	return func(q *QueueOptions) {
 		if f != nil {
 			q.AccountShardIterationEnabled = f
+		}
+	}
+}
+
+func WithQueueItemEarliestPeekTimeEnabled(f QueueItemEarliestPeekTimeEnabled) QueueOpt {
+	return func(q *QueueOptions) {
+		if f != nil {
+			q.QueueItemEarliestPeekTimeEnabled = f
 		}
 	}
 }
@@ -353,11 +366,12 @@ type QueueRunMode struct {
 }
 
 type QueueOptions struct {
-	PartitionPriorityFinder      PartitionPriorityFinder
-	AccountPriorityFinder        AccountPriorityFinder
-	AccountExists                AccountExists
-	PartitionPausedGetter        PartitionPausedGetter
-	AccountShardIterationEnabled AccountShardIterationEnabled
+	PartitionPriorityFinder          PartitionPriorityFinder
+	AccountPriorityFinder            AccountPriorityFinder
+	AccountExists                    AccountExists
+	PartitionPausedGetter            PartitionPausedGetter
+	AccountShardIterationEnabled     AccountShardIterationEnabled
+	QueueItemEarliestPeekTimeEnabled QueueItemEarliestPeekTimeEnabled
 
 	lifecycles QueueLifecycleListeners
 
@@ -770,6 +784,9 @@ func NewQueueOptions(
 			}
 		},
 		AllowKeyQueues: func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool {
+			return false
+		},
+		QueueItemEarliestPeekTimeEnabled: func(ctx context.Context, shardName string, acctID, envID, fnID uuid.UUID) bool {
 			return false
 		},
 		shadowPartitionProcessCount: func(ctx context.Context, acctID uuid.UUID) int {

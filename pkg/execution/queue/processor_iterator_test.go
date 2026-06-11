@@ -67,6 +67,8 @@ type mockShardForIterator struct {
 	runningCountCalls       int32
 	statusCount             int64
 	statusCountCalls        int32
+	earliestPeekTimes       sync.Map
+	earliestPeekTimeCalls   int32
 }
 
 func (m *mockShardForIterator) Name() string {
@@ -99,6 +101,12 @@ func (m *mockShardForIterator) ItemLeaseConstraintCheck(
 func (m *mockShardForIterator) Lease(ctx context.Context, item QueueItem, duration time.Duration, now time.Time, options ...LeaseOptionFn) (*ulid.ULID, error) {
 	id := ulid.Make()
 	return &id, nil
+}
+
+func (m *mockShardForIterator) SetEarliestPeekTime(ctx context.Context, item QueueItem, at time.Time) (time.Time, error) {
+	atomic.AddInt32(&m.earliestPeekTimeCalls, 1)
+	actual, _ := m.earliestPeekTimes.LoadOrStore(item.ID, at)
+	return actual.(time.Time), nil
 }
 
 func (m *mockShardForIterator) Requeue(ctx context.Context, i QueueItem, at time.Time, opts ...RequeueOptionFn) error {
