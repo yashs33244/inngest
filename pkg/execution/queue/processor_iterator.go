@@ -13,6 +13,7 @@ import (
 	"github.com/inngest/inngest/pkg/telemetry/metrics"
 	"github.com/oklog/ulid/v2"
 	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -64,23 +65,28 @@ type ProcessorIterator struct {
 
 func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 	var err error
+	earliestPeekTimeLimit := p.earliestPeekTimeLimit(ctx)
+	recordEarliestPeekTimeCutoff := sync.OnceFunc(func() {
+		p.recordEarliestPeekTimeCutoff(ctx, earliestPeekTimeLimit)
+	})
 
 	// set flags to true to begin with
 	p.IsCustomKeyLimitOnly.Store(true)
 	p.IsSemaphoreLimitOnly.Store(true)
 
 	eg := errgroup.Group{}
-	for _, i := range p.Items {
+	for idx, i := range p.Items {
 		if i == nil {
 			// THIS SHOULD NEVER HAPPEN. Skip gracefully and log error
 			logger.StdlibLogger(ctx).Error("nil queue item in partition", "partition", p.Partition)
 			continue
 		}
 
+		shouldSetEarliestPeekTime := earliestPeekTimeLimit > 0 && idx < earliestPeekTimeLimit
 		if p.Parallel {
 			item := *i
 			eg.Go(func() error {
-				err := p.Process(ctx, &item)
+				err := p.process(ctx, &item, shouldSetEarliestPeekTime)
 				if err != nil {
 					// NOTE: ignore if the queue item is not found
 					if errors.Is(err, ErrQueueItemNotFound) {
@@ -93,10 +99,16 @@ func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 		}
 
 		// non-parallel (sequential fifo) processing.
-		if err = p.Process(ctx, i); err != nil {
+		if err = p.process(ctx, i, shouldSetEarliestPeekTime); err != nil {
 			// NOTE: ignore if the queue item is not found
 			if errors.Is(err, ErrQueueItemNotFound) {
 				continue
+			}
+			if concurrencyLimitReason, ok := p.earliestPeekTimeRemainingReason(err); ok {
+				if stampErr := p.setRemainingEarliestPeekTimes(ctx, idx+1, earliestPeekTimeLimit, concurrencyLimitReason); stampErr != nil {
+					err = stampErr
+				}
+				recordEarliestPeekTimeCutoff()
 			}
 			// always break on the first error;  if processing returns an error we
 			// always assume that we stop iterating.
@@ -114,6 +126,8 @@ func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 		err = eg.Wait()
 	}
 
+	recordEarliestPeekTimeCutoff()
+
 	if errors.Is(err, ErrProcessStopIterator) {
 		// This is safe;  it's stopping safely but isn't an error.
 		return nil
@@ -127,7 +141,145 @@ func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 	return err
 }
 
+func (p *ProcessorIterator) earliestPeekTimeLimit(ctx context.Context) int {
+	for _, item := range p.Items {
+		if item == nil {
+			continue
+		}
+		return p.Queue.Options().ItemEarliestPeekTimeLimit(ctx, p.Queue.Shard().Name(), *item)
+	}
+
+	return 0
+}
+
+func (p *ProcessorIterator) peekTime() time.Time {
+	if !p.StaticTime.IsZero() {
+		return p.StaticTime
+	}
+
+	return p.Queue.Clock().Now()
+}
+
+func (p *ProcessorIterator) setEarliestPeekTime(ctx context.Context, item *QueueItem, span oteltrace.Span) error {
+	l := logger.StdlibLogger(ctx).With("partition", p.Partition, "item", item)
+
+	earliestPeekTime, err := p.Queue.Shard().SetEarliestPeekTime(ctx, *item, p.peekTime())
+	if err != nil {
+		span.RecordError(err)
+		l.ReportError(err, "could not set earliest peek time")
+		return ErrProcessStopIterator
+	}
+	item.EarliestPeekTime = earliestPeekTime.UnixMilli()
+
+	return nil
+}
+
+func (p *ProcessorIterator) setRemainingEarliestPeekTimes(ctx context.Context, start, limit int, reason string) error {
+	if limit <= 0 || start >= len(p.Items) {
+		return nil
+	}
+
+	var processed int64
+	for idx := start; idx < len(p.Items) && idx < limit; idx++ {
+		item := p.Items[idx]
+		if item == nil {
+			logger.StdlibLogger(ctx).Error("nil queue item in partition", "partition", p.Partition)
+			continue
+		}
+
+		partitionIdentifier := p.Partition.Identifier()
+		traceCtx, span := p.Queue.Options().ConditionalTracer.NewSpan(ctx, "queue.SetRemainingEarliestPeekTime", p.Partition.AccountID, partitionIdentifier.EnvID, partitionIdentifier.FunctionID)
+		span.SetAttributes(attribute.String("partition_id", p.Partition.ID))
+		span.SetAttributes(attribute.String("item_kind", item.Data.Kind))
+		span.SetAttributes(attribute.String("run_id", item.Data.Identifier.RunID.String()))
+		span.SetAttributes(attribute.String("item_id", item.ID))
+		span.SetAttributes(attribute.String("limiting_constraint", reason))
+		if item.Data.JobID != nil {
+			span.SetAttributes(attribute.String("job_id", *item.Data.JobID))
+		}
+
+		err := p.setEarliestPeekTime(traceCtx, item, span)
+		setEarliestPeekTimeSpanAttributes(span, item)
+		span.End()
+		if err != nil {
+			return err
+		}
+
+		processed++
+	}
+
+	if processed > 0 {
+		metrics.IncrQueueItemEarliestPeekTimeRemainingSetCounter(ctx, processed, metrics.CounterOpt{
+			PkgName: pkgName,
+			Tags: map[string]any{
+				"queue_shard":         p.Queue.Shard().Name(),
+				"limiting_constraint": reason,
+			},
+		})
+	}
+
+	return nil
+}
+
+func (p *ProcessorIterator) recordEarliestPeekTimeCutoff(ctx context.Context, limit int) {
+	if limit <= 0 || limit >= len(p.Items) {
+		return
+	}
+
+	var cutoff int64
+	for idx := limit; idx < len(p.Items); idx++ {
+		if p.Items[idx] != nil {
+			cutoff++
+		}
+	}
+	if cutoff == 0 {
+		return
+	}
+
+	metrics.IncrQueueItemEarliestPeekTimeCutoffCounter(ctx, cutoff, metrics.CounterOpt{
+		PkgName: pkgName,
+		Tags: map[string]any{
+			"queue_shard": p.Queue.Shard().Name(),
+		},
+	})
+}
+
+func (p *ProcessorIterator) earliestPeekTimeRemainingReason(err error) (string, bool) {
+	switch {
+	case errors.Is(err, ErrAccountConcurrencyLimit):
+		return "account_concurrency_limit", true
+	case errors.Is(err, ErrPartitionConcurrencyLimit):
+		return "partition_concurrency_limit", true
+	default:
+		return "", false
+	}
+}
+
+func setEarliestPeekTimeSpanAttributes(span oteltrace.Span, item *QueueItem) {
+	if item.EarliestPeekTime == 0 {
+		return
+	}
+
+	span.SetAttributes(attribute.Int64("earliest_peek_time_ms", item.EarliestPeekTime))
+
+	expectedRunTimeMS := item.WallTimeMS
+	if expectedRunTimeMS == 0 {
+		expectedRunTimeMS = item.AtMS
+	}
+	if expectedRunTimeMS == 0 {
+		return
+	}
+
+	discoveryLatency := time.UnixMilli(item.EarliestPeekTime).Sub(time.UnixMilli(expectedRunTimeMS))
+	span.SetAttributes(attribute.Int64("expected_run_time_ms", expectedRunTimeMS))
+	span.SetAttributes(attribute.Int64("job_discovery_latency_ms", discoveryLatency.Milliseconds()))
+}
+
 func (p *ProcessorIterator) Process(ctx context.Context, item *QueueItem) error {
+	return p.process(ctx, item, p.Queue.Options().ItemEnableEarliestPeekTime(ctx, p.Queue.Shard().Name(), *item))
+}
+
+func (p *ProcessorIterator) process(ctx context.Context, item *QueueItem, shouldSetEarliestPeekTime bool) error {
 	l := logger.StdlibLogger(ctx).With("partition", p.Partition, "item", item)
 
 	partitionIdentifier := p.Partition.Identifier()
@@ -146,11 +298,6 @@ func (p *ProcessorIterator) Process(ctx context.Context, item *QueueItem) error 
 	item.Data.At = time.UnixMilli(item.AtMS)
 	item.Data.EnqueuedAt = time.UnixMilli(item.EnqueuedAt)
 
-	peekTime := p.StaticTime
-	if peekTime.IsZero() {
-		peekTime = p.Queue.Clock().Now()
-	}
-
 	// Check the sojourn delay for this item in the queue. Tracking system
 	// latency vs sojourn latency from concurrency is important.
 	//
@@ -160,29 +307,12 @@ func (p *ProcessorIterator) Process(ctx context.Context, item *QueueItem) error 
 	// worker capacity should not prevent us from stamping every item returned by
 	// Peek. The Redis side key is set with NX, so the first observed peek wins
 	// and later attempts only read that original timestamp back into the item.
-	if p.Queue.Options().ItemEnableEarliestPeekTime(ctx, p.Queue.Shard().Name(), *item) {
-		earliestPeekTime, err := p.Queue.Shard().SetEarliestPeekTime(ctx, *item, peekTime)
-		if err != nil {
-			span.RecordError(err)
-			l.ReportError(err, "could not set earliest peek time")
-			return ErrProcessStopIterator
-		}
-		item.EarliestPeekTime = earliestPeekTime.UnixMilli()
-	}
-
-	if item.EarliestPeekTime > 0 {
-		span.SetAttributes(attribute.Int64("earliest_peek_time_ms", item.EarliestPeekTime))
-
-		expectedRunTimeMS := item.WallTimeMS
-		if expectedRunTimeMS == 0 {
-			expectedRunTimeMS = item.AtMS
-		}
-		if expectedRunTimeMS > 0 {
-			discoveryLatency := time.UnixMilli(item.EarliestPeekTime).Sub(time.UnixMilli(expectedRunTimeMS))
-			span.SetAttributes(attribute.Int64("expected_run_time_ms", expectedRunTimeMS))
-			span.SetAttributes(attribute.Int64("job_discovery_latency_ms", discoveryLatency.Milliseconds()))
+	if shouldSetEarliestPeekTime {
+		if err := p.setEarliestPeekTime(ctx, item, span); err != nil {
+			return err
 		}
 	}
+	setEarliestPeekTimeSpanAttributes(span, item)
 
 	if item.IsLeased(p.Queue.Clock().Now()) {
 		span.SetAttributes(attribute.String("skip_reason", "already_leased"))
@@ -432,7 +562,7 @@ func (p *ProcessorIterator) Process(ctx context.Context, item *QueueItem) error 
 			})
 		}
 
-		return fmt.Errorf("concurrency hit: %w", ErrProcessStopIterator)
+		return fmt.Errorf("concurrency hit: %w: %w", ErrProcessStopIterator, cause)
 	case ErrConcurrencyLimitCustomKey:
 		p.IsSemaphoreLimitOnly.Store(false)
 		p.CtrConcurrency.Add(1)

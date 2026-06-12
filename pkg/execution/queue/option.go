@@ -40,10 +40,10 @@ type QueueProcessorOpt func(q *queueProcessor)
 // should fan out across every shard instead of resolving the account's shard.
 type AccountShardIterationEnabled func(ctx context.Context, accountID uuid.UUID) bool
 
-// QueueItemEarliestPeekTimeEnabled controls whether the queue records a
-// side-key timestamp for the first time an item is observed by the processor
-// iterator.
-type QueueItemEarliestPeekTimeEnabled func(ctx context.Context, shardName string, acctID, envID, fnID uuid.UUID) bool
+// QueueItemEarliestPeekTimeEnabled returns the maximum number of queue items
+// per peek batch that should perform the earliest-peek-time side-key set/read.
+// A value <= 0 disables this behavior.
+type QueueItemEarliestPeekTimeEnabled func(ctx context.Context, shardName string, acctID, envID, fnID uuid.UUID) int
 
 func WithName(name string) QueueProcessorOpt {
 	return func(q *queueProcessor) {
@@ -97,6 +97,29 @@ func WithQueueItemEarliestPeekTimeEnabled(f QueueItemEarliestPeekTimeEnabled) Qu
 			q.QueueItemEarliestPeekTimeEnabled = f
 		}
 	}
+}
+
+func (o QueueOptions) ItemEarliestPeekTimeLimit(ctx context.Context, shardName string, item QueueItem) int {
+	if o.QueueItemEarliestPeekTimeEnabled == nil {
+		return 0
+	}
+
+	limit := o.QueueItemEarliestPeekTimeEnabled(
+		ctx,
+		shardName,
+		item.Data.Identifier.AccountID,
+		item.Data.Identifier.WorkspaceID,
+		item.FunctionID,
+	)
+	if limit < 0 {
+		return 0
+	}
+
+	return limit
+}
+
+func (o QueueOptions) ItemEnableEarliestPeekTime(ctx context.Context, shardName string, item QueueItem) bool {
+	return o.ItemEarliestPeekTimeLimit(ctx, shardName, item) > 0
 }
 
 func WithIdempotencyTTL(t time.Duration) QueueOpt {
@@ -786,8 +809,8 @@ func NewQueueOptions(
 		AllowKeyQueues: func(ctx context.Context, acctID, envID, fnID uuid.UUID) bool {
 			return false
 		},
-		QueueItemEarliestPeekTimeEnabled: func(ctx context.Context, shardName string, acctID, envID, fnID uuid.UUID) bool {
-			return false
+		QueueItemEarliestPeekTimeEnabled: func(ctx context.Context, shardName string, acctID, envID, fnID uuid.UUID) int {
+			return 0
 		},
 		shadowPartitionProcessCount: func(ctx context.Context, acctID uuid.UUID) int {
 			return 5

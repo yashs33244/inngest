@@ -48,8 +48,11 @@ func TestProcessorIteratorSetsEarliestPeekTimeBeforeConstraintLimit(t *testing.T
 		osqueue.WithClock(clock),
 		osqueue.WithCapacityManager(cm),
 		osqueue.WithAcquireCapacityLeaseOnBacklogRefill(true),
-		osqueue.WithQueueItemEarliestPeekTimeEnabled(func(ctx context.Context, shardName string, acctID, gotEnvID, gotFnID uuid.UUID) bool {
-			return shardName == "test" && acctID == accountID && gotEnvID == envID && gotFnID == fnID
+		osqueue.WithQueueItemEarliestPeekTimeEnabled(func(ctx context.Context, shardName string, acctID, gotEnvID, gotFnID uuid.UUID) int {
+			if shardName == "test" && acctID == accountID && gotEnvID == envID && gotFnID == fnID {
+				return 100
+			}
+			return 0
 		}),
 		osqueue.WithPartitionConstraintConfigGetter(func(ctx context.Context, p osqueue.PartitionIdentifier) osqueue.PartitionConstraintConfig {
 			return osqueue.PartitionConstraintConfig{
@@ -120,6 +123,117 @@ func TestProcessorIteratorSetsEarliestPeekTimeBeforeConstraintLimit(t *testing.T
 	loaded, err := shard.LoadQueueItem(ctx, qi2.ID)
 	require.NoError(t, err)
 	require.Zero(t, loaded.EarliestPeekTime, "earliest peek time should live in the side key, not the queue item hash")
+}
+
+func TestProcessorIteratorSetsRemainingEarliestPeekTimesUpToLimitAfterConcurrencyStop(t *testing.T) {
+	ctx := context.Background()
+
+	r := miniredis.RunT(t)
+	rc, err := rueidis.NewClient(rueidis.ClientOption{
+		InitAddress:  []string{r.Addr()},
+		DisableCache: true,
+	})
+	require.NoError(t, err)
+	defer rc.Close()
+
+	clock := clockwork.NewFakeClockAt(time.Date(2026, 6, 11, 10, 0, 0, 123_000_000, time.UTC))
+	r.SetTime(clock.Now())
+
+	accountID, envID, fnID := uuid.New(), uuid.New(), uuid.New()
+
+	cmLifecycles := constraintapi.NewConstraintAPIDebugLifecycles()
+	cm, err := constraintapi.NewRedisCapacityManager(
+		constraintapi.WithClient(rc),
+		constraintapi.WithShardName("test"),
+		constraintapi.WithClock(clock),
+		constraintapi.WithLifecycles(cmLifecycles),
+	)
+	require.NoError(t, err)
+
+	const earliestPeekTimeLimit = 5
+	options := []osqueue.QueueOpt{
+		osqueue.WithClock(clock),
+		osqueue.WithCapacityManager(cm),
+		osqueue.WithAcquireCapacityLeaseOnBacklogRefill(true),
+		osqueue.WithQueueItemEarliestPeekTimeEnabled(func(ctx context.Context, shardName string, acctID, gotEnvID, gotFnID uuid.UUID) int {
+			if shardName == "test" && acctID == accountID && gotEnvID == envID && gotFnID == fnID {
+				return earliestPeekTimeLimit
+			}
+			return 0
+		}),
+		osqueue.WithPartitionConstraintConfigGetter(func(ctx context.Context, p osqueue.PartitionIdentifier) osqueue.PartitionConstraintConfig {
+			return osqueue.PartitionConstraintConfig{
+				FunctionVersion: 1,
+				Concurrency: osqueue.PartitionConcurrency{
+					AccountConcurrency:  1,
+					FunctionConcurrency: 1,
+				},
+			}
+		}),
+	}
+
+	queueClient := redis_state.NewQueueClient(rc, redis_state.QueueDefaultKey)
+	shard := redis_state.NewQueueShard("test", queueClient, options...)
+
+	shardRegistry, err := osqueue.NewSingleShardRegistry(shard)
+	require.NoError(t, err)
+	q, err := osqueue.New(ctx, "test", shardRegistry, options...)
+	require.NoError(t, err)
+
+	makeItem := func() osqueue.QueueItem {
+		return osqueue.QueueItem{
+			FunctionID:  fnID,
+			WorkspaceID: envID,
+			Data: osqueue.Item{
+				Kind: osqueue.KindStart,
+				Identifier: state.Identifier{
+					AccountID:   accountID,
+					WorkspaceID: envID,
+					WorkflowID:  fnID,
+					RunID:       ulid.MustNew(ulid.Timestamp(clock.Now()), rand.Reader),
+				},
+				WorkspaceID: envID,
+			},
+		}
+	}
+
+	items := make([]*osqueue.QueueItem, 10)
+	for i := range items {
+		qi, err := shard.EnqueueItem(ctx, makeItem(), clock.Now(), osqueue.EnqueueOpts{})
+		require.NoError(t, err)
+		items[i] = &qi
+	}
+
+	partition := osqueue.ItemPartition(ctx, *items[0])
+	peekTime := clock.Now().Add(250 * time.Millisecond)
+	iter := osqueue.ProcessorIterator{
+		Partition:  &partition,
+		Items:      items,
+		Queue:      q,
+		StaticTime: peekTime,
+	}
+
+	err = iter.Iterate(ctx)
+	require.NoError(t, err)
+
+	require.Len(t, cmLifecycles.AcquireCalls, 2)
+	require.Len(t, cmLifecycles.AcquireCalls[0].GrantedLeases, 1)
+	require.Len(t, cmLifecycles.AcquireCalls[1].GrantedLeases, 0)
+	require.Len(t, cmLifecycles.AcquireCalls[1].LimitingConstraints, 1)
+
+	for i, qi := range items {
+		key := queueClient.KeyGenerator().QueueItemEarliestPeekTime(qi.ID)
+		if i < earliestPeekTimeLimit {
+			require.Equal(t, peekTime.UnixMilli(), qi.EarliestPeekTime, "item %d should be stamped", i)
+			val, err := r.Get(key)
+			require.NoError(t, err)
+			require.Equal(t, strconv.FormatInt(peekTime.UnixMilli(), 10), val)
+			continue
+		}
+
+		require.Zero(t, qi.EarliestPeekTime, "item %d should be beyond the cutoff", i)
+		require.False(t, r.Exists(key), "item %d should not have a side key", i)
+	}
 }
 
 func TestSetEarliestPeekTimeOnlyStoresFirstTimestamp(t *testing.T) {
