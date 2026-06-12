@@ -146,7 +146,7 @@ func (p *ProcessorIterator) Process(ctx context.Context, item *QueueItem) error 
 	item.Data.At = time.UnixMilli(item.AtMS)
 	item.Data.EnqueuedAt = time.UnixMilli(item.EnqueuedAt)
 
-	if p.Queue.Options().ItemEarliestPeekTimeConfig(ctx, p.Queue.Shard().Name(), *item).Enabled {
+	if item.EarliestPeekTime == 0 && p.Queue.Options().ItemEarliestPeekTimeConfig(ctx, p.Queue.Shard().Name(), *item).Enabled {
 		peekTime := p.StaticTime
 		if peekTime.IsZero() {
 			peekTime = p.Queue.Clock().Now()
