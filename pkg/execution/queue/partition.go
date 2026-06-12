@@ -42,6 +42,7 @@ type QueuePartition struct {
 	// Last represents the time that this partition was last leased, as a millisecond
 	// unix epoch.  In essence, we need this to track how frequently we're leasing and
 	// attempting to run items in the partition's queue.
+	// Without this, we cannot track sojourn latency.
 	Last int64 `json:"last"`
 	// ForcedAtMS records the time that the partition is forced to, in milliseconds, if
 	// the partition has been forced into the future via concurrency issues. This means

@@ -71,10 +71,11 @@ const (
 
 func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 	var err error
-	earliestPeekTimeLimit := p.earliestPeekTimeLimit(ctx)
-	recordEarliestPeekTimeCutoff := sync.OnceFunc(func() {
-		p.recordEarliestPeekTimeCutoff(ctx, earliestPeekTimeLimit)
-	})
+	earliestPeekTimeConfig := p.earliestPeekTimeConfig(ctx)
+	setEarliestPeekTime := earliestPeekTimeConfig.Enabled
+	bulkStampLimit := earliestPeekTimeConfig.BulkStampLimit
+	nextUnprocessedItem := 0
+	remainingEarliestPeekTimeReason := ""
 
 	// set flags to true to begin with
 	p.IsCustomKeyLimitOnly.Store(true)
@@ -85,14 +86,14 @@ func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 		if i == nil {
 			// THIS SHOULD NEVER HAPPEN. Skip gracefully and log error
 			logger.StdlibLogger(ctx).Error("nil queue item in partition", "partition", p.Partition)
+			nextUnprocessedItem = idx + 1
 			continue
 		}
 
-		shouldSetEarliestPeekTime := earliestPeekTimeLimit > 0 && idx < earliestPeekTimeLimit
 		if p.Parallel {
 			item := *i
 			eg.Go(func() error {
-				err := p.process(ctx, &item, shouldSetEarliestPeekTime)
+				err := p.process(ctx, &item, setEarliestPeekTime)
 				if err != nil {
 					// NOTE: ignore if the queue item is not found
 					if errors.Is(err, ErrQueueItemNotFound) {
@@ -101,21 +102,21 @@ func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 				}
 				return err
 			})
+			nextUnprocessedItem = idx + 1
 			continue
 		}
 
 		// non-parallel (sequential fifo) processing.
-		if err = p.process(ctx, i, shouldSetEarliestPeekTime); err != nil {
+		if err = p.process(ctx, i, setEarliestPeekTime); err != nil {
 			// NOTE: ignore if the queue item is not found
 			if errors.Is(err, ErrQueueItemNotFound) {
+				nextUnprocessedItem = idx + 1
 				continue
 			}
 			if concurrencyLimitReason, ok := p.earliestPeekTimeRemainingReason(err); ok {
-				if stampErr := p.setRemainingEarliestPeekTimes(ctx, idx+1, earliestPeekTimeLimit, concurrencyLimitReason); stampErr != nil {
-					err = stampErr
-				}
-				recordEarliestPeekTimeCutoff()
+				remainingEarliestPeekTimeReason = concurrencyLimitReason
 			}
+			nextUnprocessedItem = idx + 1
 			// always break on the first error;  if processing returns an error we
 			// always assume that we stop iterating.
 			//
@@ -125,6 +126,7 @@ func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 			// * some other error, which means something went wrong.
 			break
 		}
+		nextUnprocessedItem = idx + 1
 	}
 
 	if p.Parallel {
@@ -132,7 +134,14 @@ func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 		err = eg.Wait()
 	}
 
-	recordEarliestPeekTimeCutoff()
+	if setEarliestPeekTime && !p.Parallel && remainingEarliestPeekTimeReason != "" {
+		if bulkStampLimit > 0 {
+			if stampErr := p.setRemainingEarliestPeekTimes(ctx, nextUnprocessedItem, bulkStampLimit, remainingEarliestPeekTimeReason); stampErr != nil {
+				err = stampErr
+			}
+		}
+		p.recordEarliestPeekTimeCutoff(ctx, nextUnprocessedItem, bulkStampLimit)
+	}
 
 	if errors.Is(err, ErrProcessStopIterator) {
 		// This is safe;  it's stopping safely but isn't an error.
@@ -147,15 +156,15 @@ func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 	return err
 }
 
-func (p *ProcessorIterator) earliestPeekTimeLimit(ctx context.Context) int {
+func (p *ProcessorIterator) earliestPeekTimeConfig(ctx context.Context) QueueItemEarliestPeekTimeConfig {
 	for _, item := range p.Items {
 		if item == nil {
 			continue
 		}
-		return p.Queue.Options().ItemEarliestPeekTimeLimit(ctx, p.Queue.Shard().Name(), *item)
+		return p.Queue.Options().ItemEarliestPeekTimeConfig(ctx, p.Queue.Shard().Name(), *item)
 	}
 
-	return 0
+	return QueueItemEarliestPeekTimeConfig{}
 }
 
 func (p *ProcessorIterator) peekTime() time.Time {
@@ -202,8 +211,13 @@ func (p *ProcessorIterator) setRemainingEarliestPeekTimes(ctx context.Context, s
 		return nil
 	}
 
+	// The limit is an additional tail budget after items already visited by
+	// Iterate. Visited items were stamped individually, including the item that
+	// returned the concurrency limit.
+	end := min(len(p.Items), start+limit)
+
 	var processed int64
-	for idx := start; idx < len(p.Items) && idx < limit; idx++ {
+	for idx := start; idx < end; idx++ {
 		item := p.Items[idx]
 		if item == nil {
 			logger.StdlibLogger(ctx).Error("nil queue item in partition", "partition", p.Partition)
@@ -240,20 +254,13 @@ func (p *ProcessorIterator) setRemainingEarliestPeekTimes(ctx context.Context, s
 	return nil
 }
 
-func (p *ProcessorIterator) recordEarliestPeekTimeCutoff(ctx context.Context, limit int) {
-	if limit <= 0 || limit >= len(p.Items) {
+func (p *ProcessorIterator) recordEarliestPeekTimeCutoff(ctx context.Context, start, limit int) {
+	cutoffStart := start + limit
+	if limit < 0 || cutoffStart >= len(p.Items) {
 		return
 	}
 
-	var cutoff int64
-	for idx := limit; idx < len(p.Items); idx++ {
-		if p.Items[idx] != nil {
-			cutoff++
-		}
-	}
-	if cutoff == 0 {
-		return
-	}
+	cutoff := int64(len(p.Items) - cutoffStart)
 
 	p.recordEarliestPeekTimeCounter(ctx, cutoff, queueItemEarliestPeekTimeStatusStampSkipped, nil)
 }
@@ -290,7 +297,8 @@ func setEarliestPeekTimeSpanAttributes(span oteltrace.Span, item *QueueItem) {
 }
 
 func (p *ProcessorIterator) Process(ctx context.Context, item *QueueItem) error {
-	return p.process(ctx, item, p.Queue.Options().ItemEnableEarliestPeekTime(ctx, p.Queue.Shard().Name(), *item))
+	config := p.Queue.Options().ItemEarliestPeekTimeConfig(ctx, p.Queue.Shard().Name(), *item)
+	return p.process(ctx, item, config.Enabled)
 }
 
 func (p *ProcessorIterator) process(ctx context.Context, item *QueueItem, shouldSetEarliestPeekTime bool) error {
@@ -314,18 +322,43 @@ func (p *ProcessorIterator) process(ctx context.Context, item *QueueItem, should
 
 	// Check the sojourn delay for this item in the queue. Tracking system
 	// latency vs sojourn latency from concurrency is important.
-	//
-	// We record the first time an item is observed by this iterator before
-	// checking local worker capacity or the Constraint API. This must happen
-	// before constraints because constrained items may never reach Lease, and
-	// worker capacity should not prevent us from stamping every item returned by
-	// Peek. The Redis side key is set with NX, so the first observed peek wins
-	// and later attempts only read that original timestamp back into the item.
 	if shouldSetEarliestPeekTime {
+		// We record the first time an item is observed by this iterator before
+		// checking local worker capacity or the Constraint API. This must happen
+		// before constraints because constrained items may never reach Lease, and
+		// worker capacity should not prevent us from stamping items as the iterator
+		// reaches them. The Redis side key is set with NX, so the first observed
+		// peek wins and later attempts only read that original timestamp back into
+		// the item.
 		if err := p.setEarliestPeekTime(ctx, item, span); err != nil {
 			return err
 		}
 		p.recordEarliestPeekTimeCounter(ctx, 1, queueItemEarliestPeekTimeStatusStampedIndividual, nil)
+	} else {
+		// Firstly, we check:  does the job store the first peek time?  If so, the
+		// delta between now and that time is the sojourn latency.  If not, this is either
+		// one of two cases:
+		//   - This is a new job in the queue, and we're peeking it for the first time.
+		//     Sojourn latency is 0.  Easy.
+		//   - We've peeked the queue since adding the job.  At this point, the only
+		//     conclusion is that the job wasn't peeked because of concurrency/capacity
+		//     issues, so the delta between now - job added is sojourn latency.
+		//
+		// NOTE: You might see that we use tracking semaphores and the worker itself has
+		// a maximum capacity.  We must ALWAYS peek the available capacity in our worker
+		// via the above Peek() call so that worker capacity doesn't prevent us from accessing
+		// all jobs in a peek.  This would break sojourn latency:  it only works if we know
+		// we're quitting early because of concurrency issues in a user's function, NOT because
+		// of capacity issues in our system.
+		//
+		// Anyway, here we set the first peek item to the item's start time if there was a
+		// peek since the job was added.
+		if p.Partition.Last > 0 && p.Partition.Last > item.AtMS {
+			// Fudge the earliest peek time because we know this wasn't peeked and so
+			// the peek time wasn't set;  but, as we were still processing jobs after
+			// the job was added this item was concurrency-limited.
+			item.EarliestPeekTime = item.AtMS
+		}
 	}
 	setEarliestPeekTimeSpanAttributes(span, item)
 

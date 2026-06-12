@@ -737,3 +737,128 @@ func TestProcessorIteratorIsCustomKeyLimitOnlyRace(t *testing.T) {
 	require.False(t, isCustomKeyLimitOnly,
 		"IsCustomKeyLimitOnly should be false when function concurrency limits are hit")
 }
+
+func TestProcessorIteratorUsesPartitionLastEarliestPeekFallbackWhenFlagDisabled(t *testing.T) {
+	ctx := context.Background()
+
+	accountID := uuid.New()
+	fnID := uuid.New()
+	envID := uuid.New()
+	at := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+
+	shard := &mockShardForIterator{
+		name: "test-shard",
+	}
+	mockProc := &mockQueueProcessor{
+		shard:     shard,
+		clock:     clockwork.NewRealClock(),
+		sem:       util.NewTrackingSemaphore(1),
+		workers:   make(chan ProcessItem, 1),
+		shadowMap: make(map[string]ShadowContinuation),
+		opts:      NewQueueOptions(),
+	}
+
+	require.NoError(t, mockProc.sem.Acquire(ctx, 1))
+
+	partition := &QueuePartition{
+		ID:         fnID.String(),
+		AccountID:  accountID,
+		EnvID:      &envID,
+		FunctionID: &fnID,
+		Last:       at.Add(time.Second).UnixMilli(),
+	}
+	item := &QueueItem{
+		ID:          ulid.Make().String(),
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		AtMS:        at.UnixMilli(),
+		Data: Item{
+			Kind: KindEdge,
+			Identifier: state.Identifier{
+				AccountID:   accountID,
+				WorkspaceID: envID,
+				WorkflowID:  fnID,
+				RunID:       ulid.Make(),
+			},
+		},
+	}
+
+	iter := ProcessorIterator{
+		Partition:  partition,
+		Items:      []*QueueItem{item},
+		Queue:      mockProc,
+		StaticTime: at.Add(2 * time.Second),
+	}
+
+	err := iter.Process(ctx, item)
+	require.ErrorIs(t, err, ErrProcessNoCapacity)
+	require.Equal(t, item.AtMS, item.EarliestPeekTime)
+	require.Equal(t, int32(0), atomic.LoadInt32(&shard.earliestPeekTimeCalls))
+}
+
+func TestProcessorIteratorStampsProcessedItemWhenBulkLimitZero(t *testing.T) {
+	ctx := context.Background()
+
+	accountID := uuid.New()
+	fnID := uuid.New()
+	envID := uuid.New()
+	at := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+	peekTime := at.Add(2 * time.Second)
+
+	shard := &mockShardForIterator{
+		name: "test-shard",
+	}
+	opts := NewQueueOptions()
+	WithQueueItemEarliestPeekTimeEnabled(func(ctx context.Context, shardName string, acctID, gotEnvID, gotFnID uuid.UUID) QueueItemEarliestPeekTimeConfig {
+		return QueueItemEarliestPeekTimeConfig{
+			Enabled:        true,
+			BulkStampLimit: 0,
+		}
+	})(opts)
+
+	mockProc := &mockQueueProcessor{
+		shard:     shard,
+		clock:     clockwork.NewRealClock(),
+		sem:       util.NewTrackingSemaphore(1),
+		workers:   make(chan ProcessItem, 1),
+		shadowMap: make(map[string]ShadowContinuation),
+		opts:      opts,
+	}
+
+	require.NoError(t, mockProc.sem.Acquire(ctx, 1))
+
+	partition := &QueuePartition{
+		ID:         fnID.String(),
+		AccountID:  accountID,
+		EnvID:      &envID,
+		FunctionID: &fnID,
+		Last:       at.Add(time.Second).UnixMilli(),
+	}
+	item := &QueueItem{
+		ID:          ulid.Make().String(),
+		FunctionID:  fnID,
+		WorkspaceID: envID,
+		AtMS:        at.UnixMilli(),
+		Data: Item{
+			Kind: KindEdge,
+			Identifier: state.Identifier{
+				AccountID:   accountID,
+				WorkspaceID: envID,
+				WorkflowID:  fnID,
+				RunID:       ulid.Make(),
+			},
+		},
+	}
+
+	iter := ProcessorIterator{
+		Partition:  partition,
+		Items:      []*QueueItem{item},
+		Queue:      mockProc,
+		StaticTime: peekTime,
+	}
+
+	err := iter.Process(ctx, item)
+	require.ErrorIs(t, err, ErrProcessNoCapacity)
+	require.Equal(t, peekTime.UnixMilli(), item.EarliestPeekTime)
+	require.Equal(t, int32(1), atomic.LoadInt32(&shard.earliestPeekTimeCalls))
+}
