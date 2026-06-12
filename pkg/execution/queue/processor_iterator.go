@@ -155,10 +155,10 @@ func (p *ProcessorIterator) Process(ctx context.Context, item *QueueItem) error 
 		earliestPeekTime, err := p.Queue.Shard().SetEarliestPeekTime(ctx, *item, peekTime)
 		if err != nil {
 			span.RecordError(err)
-			l.ReportError(err, "could not set earliest peek time")
-			return ErrProcessStopIterator
+			l.Warn("could not set earliest peek time", "error", err)
+		} else {
+			item.EarliestPeekTime = earliestPeekTime.UnixMilli()
 		}
-		item.EarliestPeekTime = earliestPeekTime.UnixMilli()
 	}
 
 	if item.IsLeased(p.Queue.Clock().Now()) {
