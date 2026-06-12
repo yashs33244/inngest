@@ -756,9 +756,10 @@ func TestProcessorIteratorUsesPartitionLastEarliestPeekFallbackWhenFlagDisabled(
 		workers:   make(chan ProcessItem, 1),
 		shadowMap: make(map[string]ShadowContinuation),
 		opts:      NewQueueOptions(),
+		constraintResultFunc: func() enums.QueueConstraint {
+			return enums.QueueConstraintFunctionConcurrency
+		},
 	}
-
-	require.NoError(t, mockProc.sem.Acquire(ctx, 1))
 
 	partition := &QueuePartition{
 		ID:         fnID.String(),
@@ -791,7 +792,7 @@ func TestProcessorIteratorUsesPartitionLastEarliestPeekFallbackWhenFlagDisabled(
 	}
 
 	err := iter.Process(ctx, item)
-	require.ErrorIs(t, err, ErrProcessNoCapacity)
+	require.ErrorIs(t, err, ErrProcessStopIterator)
 	require.Equal(t, item.AtMS, item.EarliestPeekTime)
 	require.Equal(t, int32(0), atomic.LoadInt32(&shard.earliestPeekTimeCalls))
 }

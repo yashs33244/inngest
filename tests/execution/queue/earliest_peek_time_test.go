@@ -179,7 +179,7 @@ func TestLeaseSetsLegacyEarliestPeekTimeWhenFeatureFlagDisabled(t *testing.T) {
 	require.False(t, r.Exists(key), "legacy path should not create the side key")
 }
 
-func TestProcessorIteratorSetsRemainingEarliestPeekTimesUpToLimitAfterConcurrencyStop(t *testing.T) {
+func TestProcessorIteratorSetsEarliestPeekTimeForProcessedItemsBeforeConcurrencyStop(t *testing.T) {
 	ctx := context.Background()
 
 	r := miniredis.RunT(t)
@@ -278,7 +278,7 @@ func TestProcessorIteratorSetsRemainingEarliestPeekTimesUpToLimitAfterConcurrenc
 	require.Len(t, cmLifecycles.AcquireCalls[1].GrantedLeases, 0)
 	require.Len(t, cmLifecycles.AcquireCalls[1].LimitingConstraints, 1)
 
-	stampedItems := len(cmLifecycles.AcquireCalls) + bulkStampLimit
+	stampedItems := len(cmLifecycles.AcquireCalls)
 	for i, qi := range items {
 		key := queueClient.KeyGenerator().QueueItemEarliestPeekTime(qi.ID)
 		if i < stampedItems {
