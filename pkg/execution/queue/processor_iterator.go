@@ -63,6 +63,12 @@ type ProcessorIterator struct {
 	IsSemaphoreLimitOnly atomic.Bool
 }
 
+const (
+	queueItemEarliestPeekTimeStatusStampedIndividual = "stamped-individual"
+	queueItemEarliestPeekTimeStatusStampedBulk       = "stamped-bulk"
+	queueItemEarliestPeekTimeStatusStampSkipped      = "stamp-skipped"
+)
+
 func (p *ProcessorIterator) Iterate(ctx context.Context) error {
 	var err error
 	earliestPeekTimeLimit := p.earliestPeekTimeLimit(ctx)
@@ -174,6 +180,23 @@ func (p *ProcessorIterator) setEarliestPeekTime(ctx context.Context, item *Queue
 	return nil
 }
 
+func (p *ProcessorIterator) recordEarliestPeekTimeCounter(ctx context.Context, count int64, status string, tags map[string]any) {
+	if count == 0 {
+		return
+	}
+
+	if tags == nil {
+		tags = map[string]any{}
+	}
+	tags["queue_shard"] = p.Queue.Shard().Name()
+	tags["status"] = status
+
+	metrics.IncrQueueItemEarliestPeekTimeCounter(ctx, count, metrics.CounterOpt{
+		PkgName: pkgName,
+		Tags:    tags,
+	})
+}
+
 func (p *ProcessorIterator) setRemainingEarliestPeekTimes(ctx context.Context, start, limit int, reason string) error {
 	if limit <= 0 || start >= len(p.Items) {
 		return nil
@@ -209,12 +232,8 @@ func (p *ProcessorIterator) setRemainingEarliestPeekTimes(ctx context.Context, s
 	}
 
 	if processed > 0 {
-		metrics.IncrQueueItemEarliestPeekTimeRemainingSetCounter(ctx, processed, metrics.CounterOpt{
-			PkgName: pkgName,
-			Tags: map[string]any{
-				"queue_shard":         p.Queue.Shard().Name(),
-				"limiting_constraint": reason,
-			},
+		p.recordEarliestPeekTimeCounter(ctx, processed, queueItemEarliestPeekTimeStatusStampedBulk, map[string]any{
+			"limiting_constraint": reason,
 		})
 	}
 
@@ -236,12 +255,7 @@ func (p *ProcessorIterator) recordEarliestPeekTimeCutoff(ctx context.Context, li
 		return
 	}
 
-	metrics.IncrQueueItemEarliestPeekTimeCutoffCounter(ctx, cutoff, metrics.CounterOpt{
-		PkgName: pkgName,
-		Tags: map[string]any{
-			"queue_shard": p.Queue.Shard().Name(),
-		},
-	})
+	p.recordEarliestPeekTimeCounter(ctx, cutoff, queueItemEarliestPeekTimeStatusStampSkipped, nil)
 }
 
 func (p *ProcessorIterator) earliestPeekTimeRemainingReason(err error) (string, bool) {
@@ -311,6 +325,7 @@ func (p *ProcessorIterator) process(ctx context.Context, item *QueueItem, should
 		if err := p.setEarliestPeekTime(ctx, item, span); err != nil {
 			return err
 		}
+		p.recordEarliestPeekTimeCounter(ctx, 1, queueItemEarliestPeekTimeStatusStampedIndividual, nil)
 	}
 	setEarliestPeekTimeSpanAttributes(span, item)
 

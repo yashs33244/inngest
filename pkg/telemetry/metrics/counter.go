@@ -31,20 +31,11 @@ func IncrQueueItemProcessedCounter(ctx context.Context, opts CounterOpt) {
 	})
 }
 
-func IncrQueueItemEarliestPeekTimeRemainingSetCounter(ctx context.Context, count int64, opts CounterOpt) {
+func IncrQueueItemEarliestPeekTimeCounter(ctx context.Context, count int64, opts CounterOpt) {
 	RecordCounterMetric(ctx, count, CounterOpt{
 		PkgName:     opts.PkgName,
-		MetricName:  "queue_item_earliest_peek_time_remaining_set_total",
-		Description: "Total number of remaining peeked queue items stamped after iterator stopped on concurrency limits",
-		Tags:        opts.Tags,
-	})
-}
-
-func IncrQueueItemEarliestPeekTimeCutoffCounter(ctx context.Context, count int64, opts CounterOpt) {
-	RecordCounterMetric(ctx, count, CounterOpt{
-		PkgName:     opts.PkgName,
-		MetricName:  "queue_item_earliest_peek_time_cutoff_total",
-		Description: "Total number of peeked queue items not stamped because the earliest peek time cap was reached",
+		MetricName:  "queue_item_earliest_peek_time_total",
+		Description: "Total number of queue items considered for earliest peek time stamping",
 		Tags:        opts.Tags,
 	})
 }
