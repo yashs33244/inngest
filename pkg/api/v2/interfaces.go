@@ -108,6 +108,19 @@ type RunsReader interface {
 	GetRuns(ctx context.Context, opts GetRunsOpts) (*GetRunsResult, error)
 }
 
+type RerunOpts struct {
+	FromStep *RerunFromStep
+}
+
+type RerunFromStep struct {
+	StepID string
+	Input  json.RawMessage
+}
+
+type RunRerunner interface {
+	Rerun(ctx context.Context, runID ulid.ULID, opts RerunOpts) (ulid.ULID, error)
+}
+
 type FunctionTraceReader interface {
 	GetSpansByRunID(ctx context.Context, runID ulid.ULID) (*cqrs.OtelSpan, error)
 	GetSpanOutput(ctx context.Context, id cqrs.SpanIdentifier) (*cqrs.SpanOutput, error)

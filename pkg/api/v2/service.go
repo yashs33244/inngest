@@ -26,6 +26,7 @@ type Service struct {
 	functionConfig FunctionConfigProvider
 	runs           FunctionRunReader
 	runList        RunsReader
+	runRerunner    RunRerunner
 	traces         FunctionTraceReader
 	executor       FunctionScheduler
 	eventPublisher EventPublisher
@@ -42,6 +43,7 @@ type ServiceOptions struct {
 	FunctionConfig      FunctionConfigProvider
 	FunctionRuns        FunctionRunReader
 	RunList             RunsReader
+	RunRerunner         RunRerunner
 	FunctionTraces      FunctionTraceReader
 	Executor            FunctionScheduler
 	EventPublisher      EventPublisher
@@ -61,6 +63,7 @@ func NewService(opts ServiceOptions) *Service {
 		functionConfig: opts.FunctionConfig,
 		runs:           opts.FunctionRuns,
 		runList:        opts.RunList,
+		runRerunner:    opts.RunRerunner,
 		traces:         opts.FunctionTraces,
 		executor:       opts.Executor,
 		eventPublisher: opts.EventPublisher,

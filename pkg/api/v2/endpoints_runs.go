@@ -3,6 +3,7 @@ package apiv2
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/inngest/inngest/pkg/inngest"
 	apiv2 "github.com/inngest/inngest/proto/gen/api/v2"
 	"github.com/oklog/ulid/v2"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -110,6 +112,71 @@ func (s *Service) GetEventRuns(ctx context.Context, req *apiv2.GetEventRunsReque
 		Metadata: &apiv2.ResponseMetadata{FetchedAt: timestamppb.Now()},
 		Page:     runsPage(result.Runs, limit, result.HasMore),
 	}, nil
+}
+
+func (s *Service) Rerun(ctx context.Context, req *apiv2.RerunRequest) (*apiv2.RerunResponse, error) {
+	if req.RunId == "" {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorMissingField, "Run ID is required")
+	}
+
+	if result := s.rateLimiter.CheckRateLimit(ctx, apiv2.V2_Rerun_FullMethodName); result.Limited {
+		return nil, s.base.NewError(http.StatusTooManyRequests, apiv2base.ErrorRateLimited,
+			"API rate limit exceeded. The request was rejected and no run was rerun.")
+	}
+
+	if s.runRerunner == nil {
+		return nil, s.base.NewError(http.StatusNotImplemented, apiv2base.ErrorNotImplemented, "Rerun is not yet implemented")
+	}
+
+	runID, err := ulid.Parse(req.RunId)
+	if err != nil {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, "Run ID must be a valid ULID")
+	}
+
+	opts, err := rerunOpts(req)
+	if err != nil {
+		return nil, s.base.NewError(http.StatusBadRequest, apiv2base.ErrorInvalidFieldFormat, err.Error())
+	}
+
+	newRunID, err := s.runRerunner.Rerun(ctx, runID, opts)
+	if err != nil {
+		if errors.Is(err, ErrRunNotFound) {
+			return nil, s.base.NewError(http.StatusNotFound, apiv2base.ErrorNotFound, "Run not found")
+		}
+		return nil, s.base.NewError(http.StatusInternalServerError, apiv2base.ErrorInternalError, "Unable to rerun run")
+	}
+
+	return &apiv2.RerunResponse{
+		Data: &apiv2.RerunData{
+			RunId: newRunID.String(),
+		},
+		Metadata: &apiv2.ResponseMetadata{FetchedAt: timestamppb.Now()},
+	}, nil
+}
+
+func rerunOpts(req *apiv2.RerunRequest) (RerunOpts, error) {
+	if req.FromStep == nil {
+		return RerunOpts{}, nil
+	}
+	if req.FromStep.StepId == "" {
+		return RerunOpts{}, fmt.Errorf("fromStep.stepId is required")
+	}
+
+	opts := RerunOpts{
+		FromStep: &RerunFromStep{
+			StepID: req.FromStep.StepId,
+		},
+	}
+
+	if req.FromStep.Input != nil {
+		input, err := protojson.Marshal(req.FromStep.Input)
+		if err != nil {
+			return RerunOpts{}, fmt.Errorf("fromStep.input must be a valid JSON array")
+		}
+		opts.FromStep.Input = json.RawMessage(input)
+	}
+
+	return opts, nil
 }
 
 func runsPageOpts(cursor string, requestedLimit int32) (ulid.ULID, int, error) {

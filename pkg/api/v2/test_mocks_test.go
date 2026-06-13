@@ -13,7 +13,9 @@ var _ AppProvider = (*mockAppProvider)(nil)
 var _ FunctionProvider = (*mockFunctionProvider)(nil)
 var _ FunctionRunReader = (*mockFunctionRunReader)(nil)
 var _ RunsReader = (*mockRunsReader)(nil)
+var _ RunRerunner = (*mockRunRerunner)(nil)
 var _ FunctionTraceReader = (*mockFunctionTraceReader)(nil)
+var _ RateLimitProvider = (*mockRateLimitProvider)(nil)
 
 type mockAppProvider struct {
 	mock.Mock
@@ -67,6 +69,16 @@ func (m *mockRunsReader) GetRuns(ctx context.Context, opts GetRunsOpts) (*GetRun
 	return result, args.Error(1)
 }
 
+type mockRunRerunner struct {
+	mock.Mock
+}
+
+func (m *mockRunRerunner) Rerun(ctx context.Context, runID ulid.ULID, opts RerunOpts) (ulid.ULID, error) {
+	args := m.Called(ctx, runID, opts)
+	runID, _ = args.Get(0).(ulid.ULID)
+	return runID, args.Error(1)
+}
+
 type mockFunctionTraceReader struct {
 	mock.Mock
 }
@@ -81,4 +93,14 @@ func (m *mockFunctionTraceReader) GetSpanOutput(ctx context.Context, id cqrs.Spa
 	args := m.Called(ctx, id)
 	output, _ := args.Get(0).(*cqrs.SpanOutput)
 	return output, args.Error(1)
+}
+
+type mockRateLimitProvider struct {
+	mock.Mock
+}
+
+func (m *mockRateLimitProvider) CheckRateLimit(ctx context.Context, method string) RateLimitResult {
+	args := m.Called(ctx, method)
+	result, _ := args.Get(0).(RateLimitResult)
+	return result
 }
